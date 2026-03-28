@@ -77,16 +77,7 @@ public class CachedMemorySegmentIndexInput extends IndexInput implements RandomA
     private final BlockSlotTinyCache.CacheHitHolder cacheHitHolder = new BlockSlotTinyCache.CacheHitHolder();
 
     /**
-     * Creates a new CachedMemorySegmentIndexInput instance.
-     * 
-     * @param resourceDescription description of the resource for debugging
-     * @param path the file path being accessed
-     * @param length the length of the file in bytes
-     * @param blockCache the main block cache for storing memory segments
-     * @param readaheadManager manager for read-ahead operations
-     * @param readaheadContext context for read-ahead policy decisions
-     * @param blockSlotTinyCache L1 cache for recently accessed blocks
-     * @return a new CachedMemorySegmentIndexInput instance
+     * Creates a new CachedMemorySegmentIndexInput instance for a normal (full) file.
      */
     public static CachedMemorySegmentIndexInput newInstance(
         String resourceDescription,
@@ -162,6 +153,10 @@ public class CachedMemorySegmentIndexInput extends IndexInput implements RandomA
     * Optimized method to get both cache block and offset in one operation.
     * Returns a pinned block that must be managed via currentBlock.
     *
+    * <p>When {@code isBlockFile} is true, the logical file offset is translated to a
+    * physical block file path. The {@link BlockSlotTinyCache} uses this physical path
+    * for cache key construction, so the block loader reads from the correct 8MB file.
+    *
     * @param pos position relative to this input
     * @return MemorySegment for the cache block (offset available in lastOffsetInBlock)
     * @throws IOException if the block cannot be acquired
@@ -172,9 +167,6 @@ public class CachedMemorySegmentIndexInput extends IndexInput implements RandomA
         final int offsetInBlock = (int) (fileOffset - blockOffset);
 
         // Fast path: reuse current block if still valid.
-        // this access is safe without generation check because currentBlock
-        // is pinned (refCount > 1) so it cannot be returned to pool or reused
-        // for different data while we hold it.
         if (blockOffset == currentBlockOffset && currentBlock != null) {
             lastOffsetInBlock = offsetInBlock;
             return currentBlock.value().segment();

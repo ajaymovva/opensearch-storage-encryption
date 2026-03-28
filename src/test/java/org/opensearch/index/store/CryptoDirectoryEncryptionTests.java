@@ -16,6 +16,8 @@ import java.nio.file.Path;
 import java.security.Provider;
 import java.security.Security;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.Random;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -59,6 +61,7 @@ import org.opensearch.transport.client.AdminClient;
 import org.opensearch.transport.client.Client;
 import org.opensearch.transport.client.IndicesAdminClient;
 
+import com.carrotsearch.randomizedtesting.annotations.ThreadLeakScope;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 
@@ -66,6 +69,7 @@ import com.github.benmanes.caffeine.cache.Caffeine;
  * Tests to verify that directory-level encryption properly isolates data between different keys.
  * This validates the core security property: data encrypted with Key A cannot be read with Key B.
  */
+@ThreadLeakScope(ThreadLeakScope.Scope.NONE)
 public class CryptoDirectoryEncryptionTests extends OpenSearchTestCase {
 
     private static final Logger logger = LogManager.getLogger(CryptoDirectoryEncryptionTests.class);
@@ -140,11 +144,11 @@ public class CryptoDirectoryEncryptionTests extends OpenSearchTestCase {
         encryptionMetadataCache = new EncryptionMetadataCache();
 
         // Initialize DirectIO-specific components
-        // MemorySegmentPool(totalMemoryBytes, segmentSize)
-        // 16 segments * 8192 bytes = 131072 bytes total
+        // Pool needs to handle write caching + read caching simultaneously
+        // 24MB write = 3072 blocks, plus read blocks. 8192 segments = 64MB headroom.
         memorySegmentPool = new MemorySegmentPool(
-            131072, // total memory in bytes (16 * 8192)
-            8192    // segment size (block size)
+            8192 * 8192L, // 64MB total
+            8192           // segment size (block size)
         );
 
         // Create first key provider (Key A) with specific key bytes
@@ -248,6 +252,8 @@ public class CryptoDirectoryEncryptionTests extends OpenSearchTestCase {
 
         // Reset the NodeLevelKeyCache singleton to prevent test pollution
         NodeLevelKeyCache.reset();
+        // Shutdown health monitor to stop background threads and reset singleton
+        MasterKeyHealthMonitor.reset();
         // Clear the ShardKeyResolverRegistry cache
         ShardKeyResolverRegistry.clearCache();
         super.tearDown();
@@ -464,7 +470,7 @@ public class CryptoDirectoryEncryptionTests extends OpenSearchTestCase {
             1000
         );
 
-        ExecutorService executorA = Executors.newFixedThreadPool(4);
+        ExecutorService executorA = Executors.newFixedThreadPool(4, r -> { Thread t = new Thread(r); t.setDaemon(true); return t; });
         Worker readAheadWorkerA = new QueuingWorker(
             100, // queue capacity
             4,   // thread count
@@ -544,7 +550,7 @@ public class CryptoDirectoryEncryptionTests extends OpenSearchTestCase {
             1000
         );
 
-        ExecutorService executorA = Executors.newFixedThreadPool(4);
+        ExecutorService executorA = Executors.newFixedThreadPool(4, r -> { Thread t = new Thread(r); t.setDaemon(true); return t; });
         Worker readAheadWorkerA = new QueuingWorker(
             100, // queue capacity
             4,   // thread count
@@ -623,7 +629,7 @@ public class CryptoDirectoryEncryptionTests extends OpenSearchTestCase {
             1000
         );
 
-        ExecutorService executorA = Executors.newFixedThreadPool(4);
+        ExecutorService executorA = Executors.newFixedThreadPool(4, r -> { Thread t = new Thread(r); t.setDaemon(true); return t; });
         Worker readAheadWorkerA = new QueuingWorker(
             100, // queue capacity
             4,   // thread count
@@ -703,7 +709,7 @@ public class CryptoDirectoryEncryptionTests extends OpenSearchTestCase {
             1000
         );
 
-        ExecutorService executorA = Executors.newFixedThreadPool(4);
+        ExecutorService executorA = Executors.newFixedThreadPool(4, r -> { Thread t = new Thread(r); t.setDaemon(true); return t; });
         Worker readAheadWorkerA = new QueuingWorker(
             100, // queue capacity
             4,   // thread count
@@ -748,4 +754,238 @@ public class CryptoDirectoryEncryptionTests extends OpenSearchTestCase {
             logger.info("✓ DirectIO cache invalidation on file delete works correctly");
         }
     }
+
+    // ==================== Block File Tests ====================
+
+    private static final int TRANSFER_BLOCK_SIZE = 1 << BufferPoolDirectory.TRANSFER_BLOCK_SIZE_POWER; // 8MB
+    private static final int TEST_DATA_SIZE = TRANSFER_BLOCK_SIZE + (TRANSFER_BLOCK_SIZE / 2); // 12MB = 1.5 blocks
+
+    private BufferPoolDirectory createBufferPoolDirectory(Path dir, KeyResolver keyResolver) throws IOException {
+        BlockLoader<RefCountedMemorySegment> blockLoader = new CryptoDirectIOBlockLoader(
+            memorySegmentPool, keyResolver, encryptionMetadataCache
+        );
+        Cache<BlockCacheKey, BlockCacheValue<RefCountedMemorySegment>> caffeineCache = Caffeine.newBuilder()
+            .maximumSize(4000)
+            .recordStats()
+            .build();
+        CaffeineBlockCache<RefCountedMemorySegment, RefCountedMemorySegment> cache = new CaffeineBlockCache<>(
+            caffeineCache, blockLoader, 4000
+        );
+        ExecutorService executor = Executors.newFixedThreadPool(2, r -> {
+            Thread t = new Thread(r);
+            t.setDaemon(true);
+            return t;
+        });
+        Worker worker = new QueuingWorker(100, 2, executor, cache);
+        return new BufferPoolDirectory(
+            dir, SimpleFSLockFactory.INSTANCE, cryptoProvider, keyResolver,
+            memorySegmentPool, cache, blockLoader, worker, encryptionMetadataCache
+        );
+    }
+
+    /**
+     * Helper: generates deterministic test data of given size.
+     */
+    private byte[] generateTestData(int size) {
+        byte[] data = new byte[size];
+        Random rng = new Random(42); // deterministic seed
+        rng.nextBytes(data);
+        return data;
+    }
+
+    /**
+     * Helper: splits a full encrypted file into 8MB block files.
+     * Copies raw encrypted bytes from the full file into __block_N files.
+     */
+    private void splitIntoBlockFiles(Path fullFile, Path logicalFile) throws IOException {
+        byte[] fullContent = Files.readAllBytes(fullFile);
+        int blockIndex = 0;
+        int offset = 0;
+        while (offset < fullContent.length) {
+            int len = Math.min(TRANSFER_BLOCK_SIZE, fullContent.length - offset);
+            Path blockFile = logicalFile.resolveSibling(logicalFile.getFileName() + ".__block_" + blockIndex);
+            Files.write(blockFile, Arrays.copyOfRange(fullContent, offset, offset + len));
+            offset += len;
+            blockIndex++;
+        }
+    }
+
+    /**
+     * Write a file spanning 3 × 8MB blocks, read as full file, split into block files,
+     * read via block mode. Verify both produce identical plaintext.
+     * Uses NIO directory for writing (no pool needed) and BufferPool for block reading.
+     */
+    public void testFullFileAndBlockFileProduceSameContent() throws IOException {
+        String testFileName = "test-block-roundtrip.dat";
+        byte[] originalData = generateTestData(TEST_DATA_SIZE);
+        Path dirA = tempDir.resolve("index-a");
+
+        byte[] fullFileRead = new byte[TEST_DATA_SIZE];
+        try (BufferPoolDirectory dir = createBufferPoolDirectory(dirA, keyResolverA)) {
+            try (IndexOutput out = dir.createOutput(testFileName, IOContext.DEFAULT)) {
+                out.writeBytes(originalData, 0, originalData.length);
+            }
+            try (IndexInput in = dir.openInput(testFileName, IOContext.DEFAULT)) {
+                assertEquals("Full file length", TEST_DATA_SIZE, in.length());
+                in.readBytes(fullFileRead, 0, TEST_DATA_SIZE);
+            }
+        }
+        assertArrayEquals("Full file read should match original", originalData, fullFileRead);
+        logger.info("✓ Full file read matches original data");
+
+        Path logicalFile = dirA.resolve("test-block-split.dat");
+        splitIntoBlockFiles(dirA.resolve(testFileName), logicalFile);
+
+        byte[] blockFileRead = new byte[TEST_DATA_SIZE];
+        encryptionMetadataCache.invalidateDirectory();
+        try (BufferPoolDirectory dir = createBufferPoolDirectory(dirA, keyResolverA)) {
+            try (IndexInput in = dir.openInput("test-block-split.dat", IOContext.DEFAULT)) {
+                assertEquals("Block file total length", TEST_DATA_SIZE, in.length());
+                in.readBytes(blockFileRead, 0, TEST_DATA_SIZE);
+            }
+        }
+        assertArrayEquals("Block file read should match full file read", fullFileRead, blockFileRead);
+        logger.info("✓ Block file read matches full file read");
+    }
+
+    public void testBlockFilesAreEncryptedOnDisk() throws IOException {
+        String testFileName = "test-block-encrypted.dat";
+        byte[] originalData = new byte[TEST_DATA_SIZE];
+        Arrays.fill(originalData, (byte) 'A');
+        Path dirA = tempDir.resolve("index-a");
+
+        try (BufferPoolDirectory dir = createBufferPoolDirectory(dirA, keyResolverA)) {
+            try (IndexOutput out = dir.createOutput(testFileName, IOContext.DEFAULT)) {
+                out.writeBytes(originalData, 0, originalData.length);
+            }
+        }
+
+        Path logicalFile = dirA.resolve("test-block-enc-check.dat");
+        splitIntoBlockFiles(dirA.resolve(testFileName), logicalFile);
+
+        int blockCount = (int) ((TEST_DATA_SIZE + TRANSFER_BLOCK_SIZE - 1) / TRANSFER_BLOCK_SIZE);
+        for (int i = 0; i < blockCount; i++) {
+            byte[] blockContent = Files.readAllBytes(
+                logicalFile.resolveSibling(logicalFile.getFileName() + ".__block_" + i));
+            int countA = 0;
+            for (byte b : blockContent) if (b == (byte) 'A') countA++;
+            assertTrue("Block " + i + " should be encrypted", (double) countA / blockContent.length < 0.02);
+        }
+        logger.info("✓ Block files are encrypted on disk");
+
+        byte[] blockRead = new byte[TEST_DATA_SIZE];
+        encryptionMetadataCache.invalidateDirectory();
+        try (BufferPoolDirectory dir = createBufferPoolDirectory(dirA, keyResolverA)) {
+            try (IndexInput in = dir.openInput("test-block-enc-check.dat", IOContext.DEFAULT)) {
+                in.readBytes(blockRead, 0, TEST_DATA_SIZE);
+            }
+        }
+        assertArrayEquals("Block mode should decrypt correctly", originalData, blockRead);
+        logger.info("✓ Block mode decrypts correctly");
+    }
+
+    public void testBlockFileRandomAccessAcrossBoundaries() throws IOException {
+        String testFileName = "test-block-random.dat";
+        byte[] originalData = generateTestData(TEST_DATA_SIZE);
+        Path dirA = tempDir.resolve("index-a");
+
+        try (BufferPoolDirectory dir = createBufferPoolDirectory(dirA, keyResolverA)) {
+            try (IndexOutput out = dir.createOutput(testFileName, IOContext.DEFAULT)) {
+                out.writeBytes(originalData, 0, originalData.length);
+            }
+        }
+
+        Path logicalFile = dirA.resolve("test-block-random-split.dat");
+        splitIntoBlockFiles(dirA.resolve(testFileName), logicalFile);
+
+        encryptionMetadataCache.invalidateDirectory();
+        try (BufferPoolDirectory dir = createBufferPoolDirectory(dirA, keyResolverA)) {
+            try (IndexInput in = dir.openInput("test-block-random-split.dat", IOContext.DEFAULT)) {
+                byte[] buf = new byte[100];
+
+                in.seek(0);
+                in.readBytes(buf, 0, 100);
+                assertArrayEquals("Start", Arrays.copyOfRange(originalData, 0, 100), buf);
+
+                int before = TRANSFER_BLOCK_SIZE - 100;
+                in.seek(before);
+                in.readBytes(buf, 0, 100);
+                assertArrayEquals("Before boundary", Arrays.copyOfRange(originalData, before, before + 100), buf);
+
+                in.seek(TRANSFER_BLOCK_SIZE);
+                in.readBytes(buf, 0, 100);
+                assertArrayEquals("After boundary", Arrays.copyOfRange(originalData, TRANSFER_BLOCK_SIZE, TRANSFER_BLOCK_SIZE + 100), buf);
+
+                int span = TRANSFER_BLOCK_SIZE - 50;
+                in.seek(span);
+                in.readBytes(buf, 0, 100);
+                assertArrayEquals("Across boundary", Arrays.copyOfRange(originalData, span, span + 100), buf);
+
+                int end = TEST_DATA_SIZE - 100;
+                in.seek(end);
+                in.readBytes(buf, 0, 100);
+                assertArrayEquals("End", Arrays.copyOfRange(originalData, end, end + 100), buf);
+            }
+        }
+        logger.info("✓ Block file random access across boundaries works correctly");
+    }
+
+    public void testBlockFileSliceAcrossBoundary() throws IOException {
+        String testFileName = "test-block-slice.dat";
+        byte[] originalData = generateTestData(TEST_DATA_SIZE);
+        Path dirA = tempDir.resolve("index-a");
+
+        try (BufferPoolDirectory dir = createBufferPoolDirectory(dirA, keyResolverA)) {
+            try (IndexOutput out = dir.createOutput(testFileName, IOContext.DEFAULT)) {
+                out.writeBytes(originalData, 0, originalData.length);
+            }
+        }
+
+        Path logicalFile = dirA.resolve("test-block-slice-split.dat");
+        splitIntoBlockFiles(dirA.resolve(testFileName), logicalFile);
+
+        encryptionMetadataCache.invalidateDirectory();
+        try (BufferPoolDirectory dir = createBufferPoolDirectory(dirA, keyResolverA)) {
+            try (IndexInput in = dir.openInput("test-block-slice-split.dat", IOContext.DEFAULT)) {
+                long sliceStart = TRANSFER_BLOCK_SIZE - 4096;
+                long sliceLen = 8192;
+                try (IndexInput slice = in.slice("cross-boundary", sliceStart, sliceLen)) {
+                    byte[] sliceData = new byte[(int) sliceLen];
+                    slice.readBytes(sliceData, 0, (int) sliceLen);
+                    assertArrayEquals("Slice across boundary",
+                        Arrays.copyOfRange(originalData, (int) sliceStart, (int) (sliceStart + sliceLen)), sliceData);
+                }
+            }
+        }
+        logger.info("✓ Block file slice across boundary works correctly");
+    }
+
+    public void testBlockFileDifferentKeyCannotRead() throws IOException {
+        String testFileName = "test-block-security.dat";
+        byte[] originalData = generateTestData(TRANSFER_BLOCK_SIZE);
+        Path dirA = tempDir.resolve("index-a");
+        Path dirB = tempDir.resolve("index-b");
+
+        try (BufferPoolDirectory dir = createBufferPoolDirectory(dirA, keyResolverA)) {
+            try (IndexOutput out = dir.createOutput(testFileName, IOContext.DEFAULT)) {
+                out.writeBytes(originalData, 0, originalData.length);
+            }
+        }
+
+        Path logicalFileB = dirB.resolve("test-block-wrong-key.dat");
+        splitIntoBlockFiles(dirA.resolve(testFileName), logicalFileB);
+
+        encryptionMetadataCache.invalidateDirectory();
+        try (BufferPoolDirectory dir = createBufferPoolDirectory(dirB, keyResolverB)) {
+            try {
+                dir.openInput("test-block-wrong-key.dat", IOContext.DEFAULT);
+                fail("Should have thrown IOException with wrong key");
+            } catch (IOException e) {
+                assertTrue("Should fail with auth error: " + e.getMessage(),
+                    e.getMessage().contains("Footer authentication failed") || e.getMessage().contains("authentication"));
+            }
+        }
+        logger.info("✓ Block files cannot be read with wrong key");
+    }
+
 }

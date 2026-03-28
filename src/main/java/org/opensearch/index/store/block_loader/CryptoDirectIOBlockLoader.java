@@ -108,6 +108,8 @@ public class CryptoDirectIOBlockLoader implements BlockLoader<RefCountedMemorySe
             byte[] fileKey = metadata.getFileKey();
 
             // Use frame-based decryption with derived file key
+            // For block files, add the logical base offset so IVs match the original encryption
+            long logicalOffset = startOffset + encryptionMetadataCache.getLogicalBaseOffset(normalizedPath);
             MemorySegmentDecryptor
                 .decryptInPlaceFrameBased(
                     readBytes.address(),
@@ -116,7 +118,7 @@ public class CryptoDirectIOBlockLoader implements BlockLoader<RefCountedMemorySe
                     masterKey,                                  // Master key for IV computation
                     messageId,                                  // Message ID from footer
                     org.opensearch.index.store.footer.EncryptionMetadataTrailer.DEFAULT_FRAME_SIZE, // Frame size
-                    startOffset,                                 // File offset
+                    logicalOffset,                               // Logical file offset for correct IV
                     filePath.toAbsolutePath().normalize().toString(),
                     encryptionMetadataCache
                 );

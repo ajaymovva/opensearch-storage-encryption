@@ -73,10 +73,12 @@ public class EncryptionMetadataCache {
 
     private final ConcurrentHashMap<String, FileEncryptionMetadata> fileMetadataCache;
     private final ConcurrentHashMap<FrameKey, byte[]> frameIvCache;
+    private final ConcurrentHashMap<String, Long> logicalBaseOffsetCache;
 
     public EncryptionMetadataCache() {
         this.fileMetadataCache = new ConcurrentHashMap<>(128, 0.75f, 4);
         this.frameIvCache = new ConcurrentHashMap<>(1024, 0.75f, 4);
+        this.logicalBaseOffsetCache = new ConcurrentHashMap<>(32, 0.75f, 4);
     }
 
     public static String normalizePath(Path filePath) {
@@ -124,10 +126,28 @@ public class EncryptionMetadataCache {
     public void invalidateFile(String normalizedPath) {
         fileMetadataCache.remove(normalizedPath);
         frameIvCache.keySet().removeIf(key -> key.pathString.equals(normalizedPath));
+        logicalBaseOffsetCache.remove(normalizedPath);
     }
 
     public void invalidateDirectory() {
         fileMetadataCache.clear();
         frameIvCache.clear();
+        logicalBaseOffsetCache.clear();
+    }
+
+    /**
+     * Sets the logical base offset for a block file.
+     * Used when a file is split into block files — block file N has logical base offset N * blockSize.
+     * The block loader adds this to the physical offset for correct IV computation during decryption.
+     */
+    public void setLogicalBaseOffset(String normalizedPath, long logicalBaseOffset) {
+        logicalBaseOffsetCache.put(normalizedPath, logicalBaseOffset);
+    }
+
+    /**
+     * Returns the logical base offset for a block file, or 0 if not a block file.
+     */
+    public long getLogicalBaseOffset(String normalizedPath) {
+        return logicalBaseOffsetCache.getOrDefault(normalizedPath, 0L);
     }
 }

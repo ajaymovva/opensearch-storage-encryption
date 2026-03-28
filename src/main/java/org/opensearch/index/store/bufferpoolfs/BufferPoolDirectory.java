@@ -112,12 +112,99 @@ public class BufferPoolDirectory extends FSDirectory {
         // startCacheStatsTelemetry(); // uncomment for local testing
     }
 
+    /** Default transfer block size power (2^23 = 8MB). */
+    public static final int TRANSFER_BLOCK_SIZE_POWER = 23;
+
+    /**
+     * Opens an encrypted IndexInput for a single block file.
+     * Used by external block fetch systems (e.g., BlockFetchUtils) where each block file
+     * is downloaded independently and needs its own IndexInput with encryption support.
+     *
+     * <p>The caller must ensure that the encryption metadata (footer, file key) for this
+     * block file is already populated in the {@link EncryptionMetadataCache} via
+     * {@link #prepareBlockFileMetadata(String, int, int)}.
+     *
+     * @param blockFileName the block file name (e.g., {@code _0.cfs.__block_1})
+     * @param context       the IO context
+     * @return an encrypted IndexInput for the block file
+     */
+    public IndexInput openBlockFileInput(String blockFileName, IOContext context) throws IOException {
+        return openBlockFileInput(blockFileName, context, false);
+    }
+
+    /**
+     * Opens an encrypted IndexInput for a single block file.
+     *
+     * @param blockFileName the block file name
+     * @param context       the IO context
+     * @param hasFooter     true if this block file contains the OSEF footer (i.e., it's the last block)
+     * @return an encrypted IndexInput for the block file
+     */
+    public IndexInput openBlockFileInput(String blockFileName, IOContext context, boolean hasFooter) throws IOException {
+        ensureOpen();
+        Path blockFile = dirPath.resolve(blockFileName);
+        long rawSize = Files.size(blockFile);
+        if (rawSize == 0) throw new IOException("Cannot open empty block file: " + blockFile);
+
+        long contentLength = hasFooter ? calculateContentLengthWithValidation(blockFile, rawSize) : rawSize;
+
+        ReadaheadManager rm = new ReadaheadManagerImpl(readAheadworker);
+        ReadaheadContext rc = rm.register(blockFile, contentLength);
+        BlockSlotTinyCache tc = new BlockSlotTinyCache(blockCache, blockFile, contentLength);
+
+        return CachedMemorySegmentIndexInput.newInstance(
+            "CachedMemorySegmentIndexInput(path=\"" + blockFile + "\")",
+            blockFile, contentLength, blockCache, rm, rc, tc
+        );
+    }
+
+    /**
+     * Pre-populates encryption metadata for a block file so that
+     * {@link #openBlockFileInput(String, IOContext)} can decrypt it.
+     *
+     * <p>Call this after downloading a block file from remote store but before opening it.
+     * The footer is read from the specified source block file (typically the last block
+     * which contains the OSEF footer), and the logical base offset is set so that
+     * decryption IVs match the original file's encryption.
+     *
+     * @param sourceBlockFileName the block file that contains the OSEF footer (usually the last block)
+     * @param targetBlockIndex    the 0-based block index of the file being prepared
+     * @param totalBlocks         total number of blocks (needed to know if this is the footer block)
+     */
+    public void prepareBlockFileMetadata(String sourceBlockFileName, int targetBlockIndex, int totalBlocks) throws IOException {
+        Path sourceFile = dirPath.resolve(sourceBlockFileName);
+        String sourceNorm = sourceFile.toAbsolutePath().normalize().toString();
+
+        // Ensure footer is loaded from the source (footer-containing) block file
+        if (encryptionMetadataCache.getFooter(sourceNorm) == null) {
+            calculateContentLengthWithValidation(sourceFile, Files.size(sourceFile));
+        }
+
+        var footer = encryptionMetadataCache.getFooter(sourceNorm);
+        if (footer == null) throw new IOException("No OSEF footer found in " + sourceBlockFileName);
+
+        // Populate metadata for the target block file
+        String targetBlockFileName = sourceBlockFileName.replaceAll("__block_\\d+$", "__block_" + targetBlockIndex);
+        Path targetFile = dirPath.resolve(targetBlockFileName);
+        String targetNorm = targetFile.toAbsolutePath().normalize().toString();
+
+        encryptionMetadataCache.getOrLoadMetadata(targetNorm, footer, masterKeyBytes);
+        encryptionMetadataCache.setLogicalBaseOffset(targetNorm, (long) targetBlockIndex << TRANSFER_BLOCK_SIZE_POWER);
+    }
+
     @Override
     public IndexInput openInput(String name, IOContext context) throws IOException {
         ensureOpen();
         ensureCanRead(name);
 
         Path file = dirPath.resolve(name);
+
+        // Check if this file is stored as block files (block-level fetch from remote store)
+        Path firstBlock = file.resolveSibling(file.getFileName() + ".__block_0");
+        if (Files.exists(firstBlock)) {
+            return openBlockInput(file);
+        }
+
         long rawFileSize = Files.size(file);
         if (rawFileSize == 0) {
             throw new IOException("Cannot open empty file with DirectIO: " + file);
@@ -140,6 +227,35 @@ public class BufferPoolDirectory extends FSDirectory {
                 readAheadContext,
                 pinRegistry
             );
+    }
+
+    private IndexInput openBlockInput(Path logicalFile) throws IOException {
+        int blockCount = 0;
+        while (Files.exists(logicalFile.resolveSibling(logicalFile.getFileName() + ".__block_" + blockCount))) {
+            blockCount++;
+        }
+        if (blockCount == 0) throw new IOException("No block files found for: " + logicalFile);
+
+        // Prepare metadata for all blocks using the last block's footer
+        String lastBlockFileName = logicalFile.getFileName() + ".__block_" + (blockCount - 1);
+        for (int i = 0; i < blockCount; i++) {
+            prepareBlockFileMetadata(lastBlockFileName, i, blockCount);
+        }
+
+        // Open each block file via openBlockFileInput
+        IndexInput[] delegates = new IndexInput[blockCount];
+        long totalLength = 0;
+        for (int i = 0; i < blockCount; i++) {
+            String blockFileName = logicalFile.getFileName() + ".__block_" + i;
+            boolean isLastBlock = (i == blockCount - 1);
+            delegates[i] = openBlockFileInput(blockFileName, IOContext.DEFAULT, isLastBlock);
+            totalLength += delegates[i].length();
+        }
+
+        return new BlockAwareIndexInput(
+            "BlockAwareIndexInput(path=\"" + logicalFile + "\",blocks=" + blockCount + ")",
+            delegates, totalLength, TRANSFER_BLOCK_SIZE_POWER
+        );
     }
 
     @Override
